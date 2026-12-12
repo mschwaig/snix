@@ -93,15 +93,24 @@ impl<P: AsRef<[u8]>> ReferenceScanner<P> {
     /// Scan the given buffer for all non-overlapping matches and collect them
     /// in the scanner.
     pub fn scan<S: AsRef<[u8]>>(&self, haystack: S) {
-        if haystack.as_ref().len() < self.pattern.longest_candidate() {
-            return;
+        self.scan_through(haystack.as_ref());
+    }
+
+    // Return the end of the last accepted match. A subsequent scan must
+    // not restart inside it, even when a read ends exactly on that match.
+    fn scan_through(&self, haystack: &[u8]) -> usize {
+        if haystack.len() < self.pattern.longest_candidate() {
+            return 0;
         }
 
+        let mut end = 0;
         if let Some(searcher) = &self.pattern.inner.searcher {
             for m in searcher.find(haystack) {
                 self.matches[m.pat_idx].store(true, Ordering::Release);
+                end = m.end;
             }
         }
+        end
     }
 
     pub fn pattern(&self) -> &ReferencePattern<P> {
@@ -141,6 +150,7 @@ pub struct ReferenceReader<'a, P, R> {
     scanner: &'a ReferenceScanner<P>,
     buffer: Vec<u8>,
     consumed: usize,
+    matched_end: usize,
     #[pin]
     reader: R,
 }
@@ -160,6 +170,7 @@ where
             scanner,
             buffer: Vec::with_capacity(capacity),
             consumed: 0,
+            matched_end: 0,
             reader,
         }
     }
@@ -206,12 +217,13 @@ where
         if *this.consumed < this.buffer.len() {
             return Poll::Ready(Ok(&this.buffer[*this.consumed..]));
         }
-        // We need to copy last `overlap` bytes to front to deal with references that overlap reads
+        // Retain only the unmatched suffix that can still start a match.
         if *this.consumed > overlap {
-            let start = this.buffer.len() - overlap;
+            let start = (this.buffer.len() - overlap).max(*this.matched_end);
             this.buffer.copy_within(start.., 0);
-            this.buffer.truncate(overlap);
-            *this.consumed = overlap;
+            *this.consumed -= start;
+            this.buffer.truncate(*this.consumed);
+            *this.matched_end = 0;
         }
         // Read at least until self.buffer.len() > overlap so we can do one scan
         loop {
@@ -229,8 +241,7 @@ where
             }
         }
 
-        #[allow(clippy::needless_borrows_for_generic_args)] // misfiring lint (breaks code below)
-        this.scanner.scan(&this.buffer);
+        *this.matched_end = this.scanner.scan_through(this.buffer);
 
         Poll::Ready(Ok(&this.buffer[*this.consumed..]))
     }
@@ -560,6 +571,22 @@ mod tests {
         let result = scanner.finalise();
 
         assert_eq!(result.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn overlapping_candidates_do_not_depend_on_read_boundaries() {
+        let first = "a".repeat(32);
+        let overlapping = format!("{}b", "a".repeat(31));
+        let last = "c".repeat(32);
+        let input = format!("{first}b{last}");
+        for capacity in 32..=input.len() {
+            let scanner = ReferenceScanner::new(vec![first.clone(), overlapping.clone(), last.clone()]);
+            let mut reader = ReferenceReader::with_capacity(capacity, &scanner, input.as_bytes());
+            let mut output = String::new();
+            reader.read_to_string(&mut output).await.unwrap();
+            assert_eq!(output, input);
+            assert_eq!(scanner.matches(), [true, false, true], "capacity {capacity}");
+        }
     }
 
     #[test]
