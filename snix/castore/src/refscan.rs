@@ -313,6 +313,11 @@ impl<P: AsRef<[u8]>> RewritePattern<P> {
         &self.inner.entries
     }
 
+    pub(crate) fn is_match(&self, bytes: &[u8]) -> bool {
+        bytes.len() >= self.longest_candidate()
+            && self.inner.searcher.as_ref().is_some_and(|s| s.find(bytes).next().is_some())
+    }
+
     pub fn longest_candidate(&self) -> usize {
         self.inner.longest_candidate
     }
@@ -349,12 +354,12 @@ fn rewrite_buffer_in_place<P: AsRef<[u8]>>(
     haystack: &mut [u8],
     absolute_base_offset: u64,
     positions: &mut BTreeSet<u64>,
-) {
+) -> usize {
     if haystack.len() < pattern.longest_candidate {
-        return;
+        return 0;
     }
     let Some(searcher) = &pattern.searcher else {
-        return;
+        return 0;
     };
     // wu-manber's find borrows the haystack immutably; collect first, mutate
     // afterwards. Matches are non-overlapping by construction.
@@ -362,14 +367,17 @@ fn rewrite_buffer_in_place<P: AsRef<[u8]>>(
         .find(&*haystack)
         .map(|m| (m.pat_idx, m.start))
         .collect();
+    let mut rewritten_end = 0;
     for (pat_idx, start) in matches {
         let entry = &pattern.entries[pat_idx];
         let needle_len = entry.needle.as_ref().len();
         haystack[start..start + needle_len].copy_from_slice(&entry.replacement);
+        rewritten_end = rewritten_end.max(start + needle_len);
         if entry.record_positions {
             positions.insert(absolute_base_offset + start as u64);
         }
     }
+    rewritten_end
 }
 
 /// Streaming variant of [`rewrite_in_place`]: an [`AsyncRead`] wrapper that
@@ -380,9 +388,8 @@ fn rewrite_buffer_in_place<P: AsRef<[u8]>>(
 /// `record_positions` accumulate into the reader.
 ///
 /// To make sure a needle straddling two reads is rewritten before either half
-/// is delivered to the consumer, the reader holds back the trailing
-/// `longest_candidate - 1` bytes of each fill until the next read or EOF,
-/// mirroring Nix's `RewritingSink` in `references.cc`.
+/// is delivered to the consumer, keep at most `longest_candidate - 1`
+/// unmodified bytes after the last complete match until the next fill.
 #[pin_project]
 pub struct RewritingReferenceReader<'a, P, R> {
     pattern: &'a RewritePattern<P>,
@@ -391,6 +398,7 @@ pub struct RewritingReferenceReader<'a, P, R> {
     /// Absolute byte offset of `buffer[0]` within the stream so far. Bumped
     /// each time the buffer is trimmed during the overlap copy.
     buffer_abs_start: u64,
+    ready_end: usize,
     /// Set once the underlying reader returns 0 bytes; lets the final fill
     /// emit the held-back tail.
     eof: bool,
@@ -416,6 +424,7 @@ where
             buffer: Vec::with_capacity(capacity),
             consumed: 0,
             buffer_abs_start: 0,
+            ready_end: 0,
             eof: false,
             positions: BTreeSet::new(),
             reader,
@@ -469,18 +478,9 @@ where
             .unwrap_or(0);
         let mut this = self.project();
 
-        let emit_limit = |buffer_len: usize, eof: bool, overlap: usize| -> usize {
-            if eof || overlap == 0 {
-                buffer_len
-            } else {
-                buffer_len.saturating_sub(overlap)
-            }
-        };
-
         // Still emittable data in the buffer.
-        let limit = emit_limit(this.buffer.len(), *this.eof, overlap);
-        if *this.consumed < limit {
-            return Poll::Ready(Ok(&this.buffer[*this.consumed..limit]));
+        if *this.consumed < *this.ready_end {
+            return Poll::Ready(Ok(&this.buffer[*this.consumed..*this.ready_end]));
         }
         if *this.eof {
             return Poll::Ready(Ok(&[]));
@@ -493,6 +493,7 @@ where
             this.buffer.copy_within(*this.consumed.., 0);
             this.buffer.truncate(kept);
             *this.consumed = 0;
+            *this.ready_end = 0;
         }
 
         // Fill until we have more than overlap bytes (or hit EOF).
@@ -515,21 +516,21 @@ where
             }
         }
 
-        // Mutate the buffer in place. Re-scanning the overlap region on later
-        // polls is a no-op: any match found here was rewritten to bytes that
-        // no longer match the original needle, and BTreeSet dedupes positions.
-        // FUTUREWORK: if a replacement happens to equal another needle, two
-        // sequential scans of the same bytes would chain the rewrites. Our
-        // store-path-hash use case never triggers this, so accepted as-is.
-        rewrite_buffer_in_place(
+        // A suffix of a replacement can form a new match with the next
+        // chunk. Emit through the last match; only rescan untouched input.
+        let rewritten_end = rewrite_buffer_in_place(
             &this.pattern.inner,
             this.buffer,
             *this.buffer_abs_start,
             this.positions,
         );
 
-        let limit = emit_limit(this.buffer.len(), *this.eof, overlap);
-        Poll::Ready(Ok(&this.buffer[*this.consumed..limit]))
+        *this.ready_end = if *this.eof {
+            this.buffer.len()
+        } else {
+            rewritten_end.max(this.buffer.len().saturating_sub(overlap))
+        };
+        Poll::Ready(Ok(&this.buffer[..*this.ready_end]))
     }
 
     fn consume(self: Pin<&mut Self>, amt: usize) {
@@ -708,6 +709,24 @@ mod tests {
         let positions = rewrite_in_place(&pattern, &mut bytes, 0);
         assert_eq!(positions.len(), 0);
         assert_eq!(std::str::from_utf8(&bytes).unwrap(), HELLO_DRV);
+    }
+
+    #[tokio::test]
+    async fn streaming_never_rescans_a_replacement_suffix() {
+        let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let bc = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbc";
+        let pattern = RewritePattern::new(vec![
+            rewrite(a, &[b'b'; 32]),
+            self_mask(bc, &[b'd'; 32]),
+        ]);
+        let input = format!("!{a}c{bc}");
+        for capacity in 33..=input.len() {
+            let mut reader = RewritingReferenceReader::with_capacity(capacity, &pattern, input.as_bytes());
+            let mut result = Vec::new();
+            reader.read_to_end(&mut result).await.unwrap();
+            assert_eq!(result, format!("!{}c{}", "b".repeat(32), "d".repeat(32)).as_bytes());
+            assert_eq!(reader.take_positions(), std::collections::BTreeSet::from([34]));
+        }
     }
 
     #[test]
