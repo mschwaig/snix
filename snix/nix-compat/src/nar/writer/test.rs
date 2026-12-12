@@ -93,11 +93,12 @@ fn complicated() {
 #[cfg(feature = "async")]
 #[tokio::test]
 async fn complicated_async() {
+    use nar::writer::r#async::{Field, Layout, open_with_layout};
     use std::io::Cursor;
 
     let mut buf = vec![];
-
-    let node = nar::writer::r#async::open(&mut buf).await.unwrap();
+    let mut layout = Layout::default();
+    let node = open_with_layout(&mut buf, Some(&mut layout)).await.unwrap();
 
     let mut dir_node = node.directory().await.unwrap();
 
@@ -125,4 +126,13 @@ async fn complicated_async() {
     dir_node.close().await.unwrap();
 
     assert_eq!(include_bytes!("../tests/complicated.nar"), buf.as_slice());
+    assert_eq!(layout.fields, [
+        Field::Name(136..141),
+        Field::Contents(232..232),
+        Field::Name(320..322),
+        Field::Symlink(416..440),
+        Field::Name(528..532),
+        Field::Name(664..669),
+        Field::Contents(760..760),
+    ]);
 }

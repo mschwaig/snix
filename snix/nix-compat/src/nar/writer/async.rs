@@ -45,7 +45,35 @@ pub type Writer<'a> = dyn AsyncWrite + Unpin + Send + 'a;
 
 /// Create a new NAR, writing the output to the specified writer.
 pub async fn open<'a, 'w: 'a>(writer: &'a mut Writer<'w>) -> io::Result<Node<'a, 'w>> {
-    let mut node = Node { writer };
+    open_with_layout(writer, None).await
+}
+
+/// Byte ranges of raw fields in a serialized archive, excluding length words,
+/// padding and tokens. File ranges span all writes of the same payload.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Field {
+    Name(std::ops::Range<u64>),
+    Contents(std::ops::Range<u64>),
+    Symlink(std::ops::Range<u64>),
+}
+
+#[derive(Default)]
+pub struct Layout {
+    offset: u64,
+    pub fields: Vec<Field>,
+}
+
+/// As `open`, optionally collecting a layout relative to the start of this NAR.
+/// Only use the layout after the writer has completed successfully.
+pub async fn open_with_layout<'a, 'w: 'a>(
+    writer: &'a mut Writer<'w>,
+    mut layout: Option<&'a mut Layout>,
+) -> io::Result<Node<'a, 'w>> {
+    if let Some(l) = layout.as_deref_mut() {
+        l.offset = 0;
+        l.fields.clear();
+    }
+    let mut node = Node { writer, layout };
     node.write(&wire::TOK_NAR).await?;
     Ok(node)
 }
@@ -56,11 +84,22 @@ pub async fn open<'a, 'w: 'a>(writer: &'a mut Writer<'w>) -> io::Result<Node<'a,
 /// node can be a file, a symlink or a directory containing other nodes.
 pub struct Node<'a, 'w: 'a> {
     writer: &'a mut Writer<'w>,
+    layout: Option<&'a mut Layout>,
 }
 
 impl<'a, 'w> Node<'a, 'w> {
     async fn write(&mut self, data: &[u8]) -> io::Result<()> {
-        self.writer.write_all(data).await
+        self.writer.write_all(data).await?;
+        if let Some(l) = &mut self.layout {
+            l.offset += data.len() as u64;
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, field: fn(std::ops::Range<u64>) -> Field, len: u64) {
+        if let Some(l) = &mut self.layout {
+            l.fields.push(field(l.offset..l.offset + len));
+        }
     }
 
     async fn pad(&mut self, n: u64) -> io::Result<()> {
@@ -82,6 +121,7 @@ impl<'a, 'w> Node<'a, 'w> {
 
         self.write(&wire::TOK_SYM).await?;
         self.write(&target.len().to_le_bytes()).await?;
+        self.record(Field::Symlink, target.len() as u64);
         self.write(target).await?;
         self.pad(target.len() as u64).await?;
         self.write(&wire::TOK_PAR).await?;
@@ -103,6 +143,7 @@ impl<'a, 'w> Node<'a, 'w> {
         .await?;
 
         self.write(&size.to_le_bytes()).await?;
+        self.record(Field::Contents, size);
 
         let mut need = size;
         while need != 0 {
@@ -211,12 +252,14 @@ impl<'a, 'w> Directory<'a, 'w> {
 
         self.node.write(&wire::TOK_ENT).await?;
         self.node.write(&name.len().to_le_bytes()).await?;
+        self.node.record(Field::Name, name.len() as u64);
         self.node.write(name).await?;
         self.node.pad(name.len() as u64).await?;
         self.node.write(&wire::TOK_NOD).await?;
 
         Ok(Node {
             writer: &mut *self.node.writer,
+            layout: self.node.layout.as_deref_mut(),
         })
     }
 

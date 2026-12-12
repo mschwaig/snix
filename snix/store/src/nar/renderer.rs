@@ -76,7 +76,7 @@ where
 /// necessary lookups as it traverses the structure.
 /// The contents in NAR serialization are writen to the passed [AsyncWrite].
 pub async fn write_nar<W, BS, DS>(
-    mut w: W,
+    w: W,
     root_node: &Node,
     blob_service: BS,
     directory_service: DS,
@@ -86,8 +86,23 @@ where
     BS: BlobService + Send,
     DS: DirectoryService + Send,
 {
-    // Initialize NAR writer
-    let nar_root_node = nar_writer::open(&mut w)
+    write_nar_with_layout(w, root_node, blob_service, directory_service, None).await
+}
+
+/// Render the same NAR while optionally retaining original field boundaries.
+pub async fn write_nar_with_layout<W, BS, DS>(
+    mut w: W,
+    root_node: &Node,
+    blob_service: BS,
+    directory_service: DS,
+    layout: Option<&mut nar_writer::Layout>,
+) -> Result<(), RenderError>
+where
+    W: AsyncWrite + Unpin + Send,
+    BS: BlobService + Send,
+    DS: DirectoryService + Send,
+{
+    let nar_root_node = nar_writer::open_with_layout(&mut w, layout)
         .await
         .map_err(RenderError::NARWriterError)?;
 

@@ -309,19 +309,9 @@ pub fn scan_for_references(
     })
 }
 
-/// Pass 1 of the IA→CA recursion: ingest `path` with the supplied
-/// `deps_rewrites` (IA-hash → synthetic-CA-hash, both 32-char nixbase32 ASCII)
-/// applied to file contents and symlink targets, render the resulting castore
-/// tree to NAR bytes in memory, apply [Nix's `HashModuloSink`](
-/// https://github.com/NixOS/nix/blob/master/src/libstore/references.cc)
-/// equivalent over those bytes (zero out occurrences of `self_ia_hash`,
-/// recording NAR byte positions), and derive a synthetic Nix CA store path via
-/// [`build_ca_path`].
-///
-/// The result is the synthetic CA store path that downstream consumers would
-/// see if this output had been a content-addressed derivation in the first
-/// place. It feeds into both the consumer drv's resolved-input-hash
-/// (constructive trace) and the pass-2 rewrite map for the same output.
+/// Pass 1: substitute dependencies and mask self simultaneously in original
+/// file and link fields. Names only admit self masking. Use the writer's
+/// absolute byte positions, including framing, for the modulo hash.
 pub fn rewrite_to_ca_pass1(
     path: &Path,
     name: &str,
@@ -329,25 +319,32 @@ pub fn rewrite_to_ca_pass1(
     self_ia_hash: &str,
     refs_as_ca: &[String],
 ) -> Result<StorePath<String>, HashError> {
-    let pattern = rewrite_pattern_from_map(deps_rewrites, None)?;
-    validate_hash_str(self_ia_hash)?;
+    use nix_compat::nar::writer::r#async::{Field, Layout};
 
-    let self_ia_hash_owned = self_ia_hash.to_string();
-    let refs_owned: Vec<String> = refs_as_ca.to_vec();
-    let name_owned = name.to_string();
-
-    with_hash_runtime_rewriting(path, pattern, None, move |blob_service, directory_service, root_node| async move {
+    let pattern = rewrite_pattern_from_map(deps_rewrites, Some(self_ia_hash))?;
+    let names = rewrite_pattern_from_map(&HashMap::new(), Some(self_ia_hash))?;
+    with_hash_runtime(path, move |blob_service, directory_service, root_node| async move {
         let mut nar_bytes: Vec<u8> = Vec::new();
-        snix_store::nar::write_nar(&mut nar_bytes, &root_node, blob_service, directory_service)
-            .await
-            .map_err(|e| HashError::IoError(io::Error::new(io::ErrorKind::Other, e.to_string())))?;
+        let mut layout = Layout::default();
+        snix_store::nar::write_nar_with_layout(
+            &mut nar_bytes, &root_node, blob_service, directory_service, Some(&mut layout),
+        )
+        .await
+        .map_err(io::Error::other)?;
 
-        let self_mask_pattern = RewritePattern::new(vec![RewriteEntry {
-            needle: self_ia_hash_owned,
-            replacement: vec![0u8; STORE_PATH_HASH_LEN],
-            record_positions: true,
-        }]);
-        let positions = rewrite_in_place(&self_mask_pattern, &mut nar_bytes, 0);
+        // Never scan a substituted field again: a replacement (or a suffix of
+        // it followed by original bytes) could look like self. Masking in the
+        // serialized bytes also avoids constructing NUL-containing symlinks.
+        let mut positions = Vec::new();
+        for field in layout.fields {
+            let (range, rules) = match field {
+                Field::Name(r) => (r, &names),
+                Field::Contents(r) | Field::Symlink(r) => (r, &pattern),
+            };
+            // The writer just emitted these ranges into this Vec.
+            let bytes = &mut nar_bytes[range.start as usize..range.end as usize];
+            positions.extend(rewrite_in_place(rules, bytes, range.start));
+        }
 
         // HashModuloSink: SHA256 over the masked NAR bytes, then `|<pos>` for
         // each recorded self-reference position. The trailing positions hash
@@ -361,9 +358,9 @@ pub fn rewrite_to_ca_pass1(
         let nar_modulo_hash: [u8; 32] = hasher.finalize().into();
 
         build_ca_path(
-            &name_owned,
+            name,
             &CAHash::Nar(NixHash::Sha256(nar_modulo_hash)),
-            refs_owned.iter().map(String::as_str).collect::<Vec<_>>(),
+            refs_as_ca.iter().map(String::as_str),
             !positions.is_empty(),
         )
         .map_err(|e| {
@@ -543,6 +540,20 @@ mod tests {
 
     fn root_of(dir: &tempfile::TempDir) -> PathBuf {
         dir.path().join("out")
+    }
+
+    #[test]
+    fn dependency_rewrite_cannot_create_self_in_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = format!("/nix/store/{HASH_DEP}-dep");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let rewrites = HashMap::from([(HASH_DEP.to_owned(), HASH_CA_DEP.to_owned())]);
+        let refs = [format!("/nix/store/{HASH_CA_DEP}-dep")];
+        // Neither possible original self hash occurs in the link. Even if
+        // one matches the replacement, the path cannot depend on the choice.
+        let assign = |own| rewrite_to_ca_pass1(&link, "out", &rewrites, own, &refs).unwrap();
+        assert_eq!(assign(HASH_SELF), assign(HASH_CA_DEP));
     }
 
     #[test]
