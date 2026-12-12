@@ -280,15 +280,12 @@ fn validate_hash_str(s: &str) -> Result<(), HashError> {
     Ok(())
 }
 
-/// Run the snix `ReferenceScanner` over `path`'s blob contents and symlink
-/// targets, looking for any of `candidates` (each a 32-char nixbase32
+/// Run the snix `ReferenceScanner` over `path`'s child names, blob contents and
+/// symlink targets, looking for any of `candidates` (each a 32-char nixbase32
 /// store-path hash). Returns the subset of `candidates` that were actually
 /// observed in the content.
 ///
-/// Used by the laut IA walker as a defense-in-depth equality check against
-/// Nix's stored runtime references (`nix-store -q --references`): the two
-/// sets are expected to agree exactly; any divergence is fatal at the
-/// verifier.
+/// The candidate set comes from the caller, not Nix's registered references.
 pub fn scan_for_references(
     path: &Path,
     candidates: &BTreeSet<String>,
@@ -339,7 +336,7 @@ pub fn rewrite_to_ca_pass1(
     let refs_owned: Vec<String> = refs_as_ca.to_vec();
     let name_owned = name.to_string();
 
-    with_hash_runtime_rewriting(path, pattern, move |blob_service, directory_service, root_node| async move {
+    with_hash_runtime_rewriting(path, pattern, None, move |blob_service, directory_service, root_node| async move {
         let mut nar_bytes: Vec<u8> = Vec::new();
         snix_store::nar::write_nar(&mut nar_bytes, &root_node, blob_service, directory_service)
             .await
@@ -398,12 +395,20 @@ pub struct Pass2Result {
 /// - the SHA256 NAR hash + size of the rewritten content (stamped into
 ///   `payload.out.nix[name].hash` so the verifier can recompute it
 ///   symmetrically — see laut-sign's IA branch).
+///
+/// Only self is substituted in child names: pass 1 masks self in the entire
+/// NAR but preserves external dependency names.
 pub fn rewrite_to_ca_pass2(
     path: &Path,
     rewrites_including_self: &HashMap<String, String>,
+    self_ia_hash: &str,
 ) -> Result<Pass2Result, HashError> {
     let pattern = rewrite_pattern_from_map(rewrites_including_self, None)?;
-    with_hash_runtime_rewriting(path, pattern, |blob_service, directory_service, root_node| async move {
+    let entry = pattern.entries().iter().find(|e| e.needle == self_ia_hash)
+        .ok_or_else(|| HashError::IoError(io::Error::new(io::ErrorKind::InvalidInput, "missing self rewrite")))?;
+    let names = (entry.needle.as_bytes() != entry.replacement)
+        .then(|| RewritePattern::new(vec![entry.clone()]));
+    with_hash_runtime_rewriting(path, pattern, names, |blob_service, directory_service, root_node| async move {
         let entry = snix_castore::proto::Entry::from_name_and_node("".into(), root_node.clone());
         let entry_bytes = prost::Message::encode_to_vec(&entry);
         let castore_entry_base64 = data_encoding::BASE64URL_NOPAD.encode(&entry_bytes);
@@ -431,6 +436,7 @@ pub fn rewrite_to_ca_pass2(
 fn with_hash_runtime_rewriting<F, T, Fut>(
     path: &Path,
     pattern: RewritePattern<String>,
+    names: Option<RewritePattern<String>>,
     f: F,
 ) -> Result<T, HashError>
 where
@@ -446,6 +452,7 @@ where
             directory_service.clone(),
             path,
             &pattern,
+            names.as_ref(),
         )
         .await
         .map_err(|e| {
@@ -600,8 +607,8 @@ mod tests {
         rewrites.insert(HASH_DEP.to_string(), HASH_CA_DEP.to_string());
         rewrites.insert(HASH_SELF.to_string(), HASH_CA_SELF.to_string());
 
-        let r1 = rewrite_to_ca_pass2(&root_of(&dir), &rewrites).unwrap();
-        let r2 = rewrite_to_ca_pass2(&root_of(&dir), &rewrites).unwrap();
+        let r1 = rewrite_to_ca_pass2(&root_of(&dir), &rewrites, HASH_SELF).unwrap();
+        let r2 = rewrite_to_ca_pass2(&root_of(&dir), &rewrites, HASH_SELF).unwrap();
         // Determinism: castore entry, NAR hash, and NAR size all round-trip.
         assert_eq!(r1.castore_entry_base64, r2.castore_entry_base64);
         assert_eq!(format_nar_hash(&r1.nar_hash), format_nar_hash(&r2.nar_hash));
@@ -628,8 +635,8 @@ mod tests {
             "ffffffffffffffffffffffffffffffff".to_string(),
         );
 
-        let ra = rewrite_to_ca_pass2(&root_of(&dir), &rewrites_a).unwrap();
-        let rb = rewrite_to_ca_pass2(&root_of(&dir), &rewrites_b).unwrap();
+        let ra = rewrite_to_ca_pass2(&root_of(&dir), &rewrites_a, HASH_SELF).unwrap();
+        let rb = rewrite_to_ca_pass2(&root_of(&dir), &rewrites_b, HASH_SELF).unwrap();
         assert_ne!(ra.castore_entry_base64, rb.castore_entry_base64);
         // Different self-ref replacement bytes ⇒ different NAR content ⇒
         // different NAR hash. Same size though (length-preserving rewrite).
@@ -659,6 +666,58 @@ mod tests {
         let found = scan_for_references(&root_of(&dir), &candidates).unwrap();
         let expected: BTreeSet<String> = [HASH_DEP.to_string()].into_iter().collect();
         assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn pass2_substitutes_nested_self_names_but_not_external_names() {
+        let rewrites = HashMap::from([
+            (HASH_SELF.to_owned(), HASH_CA_SELF.to_owned()),
+            (HASH_DEP.to_owned(), HASH_CA_DEP.to_owned()),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let before = dir.path().join(HASH_SELF);
+        std::fs::create_dir(&before).unwrap();
+        std::fs::write(before.join(HASH_DEP), b"data").unwrap();
+        let result = rewrite_to_ca_pass2(dir.path(), &rewrites, HASH_SELF).unwrap();
+        std::fs::rename(before, dir.path().join(HASH_CA_SELF)).unwrap();
+        assert_eq!(result.castore_entry_base64, create_castore_entry(dir.path()).unwrap());
+        let (hash, size) = calculate_nar_hash(dir.path(), None).unwrap();
+        assert_eq!(result.nar_hash, hash);
+        assert_eq!(result.nar_size, size);
+    }
+
+    #[test]
+    fn pass2_rejects_colliding_or_reordered_self_names() {
+        let rewrites = HashMap::from([(HASH_SELF.to_owned(), HASH_CA_SELF.to_owned())]);
+        for other in [HASH_CA_SELF, HASH_DEP] {
+            let dir = tempfile::tempdir().unwrap();
+            for name in [HASH_SELF, other] {
+                std::fs::write(dir.path().join(name), b"").unwrap();
+            }
+            let result = rewrite_to_ca_pass2(dir.path(), &rewrites, HASH_SELF);
+            assert!(result.err().unwrap().to_string().contains("NAR order"));
+        }
+    }
+
+    #[test]
+    fn scan_child_names_but_not_the_root() {
+        use std::os::unix::ffi::OsStringExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join(format!("{HASH_SELF}-output"));
+        std::fs::create_dir(&root).unwrap();
+        let candidates = BTreeSet::from([HASH_SELF.to_string(), HASH_DEP.to_string()]);
+        assert!(scan_for_references(&root, &candidates).unwrap().is_empty());
+        let name = std::ffi::OsString::from_vec([b"\xff-".as_slice(), HASH_DEP.as_bytes()].concat());
+        let child = root.join(name);
+        let expected = BTreeSet::from([HASH_DEP.to_string()]);
+        std::fs::write(&child, b"").unwrap();
+        assert_eq!(scan_for_references(&root, &candidates).unwrap(), expected);
+        std::fs::remove_file(&child).unwrap();
+        std::os::unix::fs::symlink("target", &child).unwrap();
+        assert_eq!(scan_for_references(&root, &candidates).unwrap(), expected);
+        std::fs::remove_file(&child).unwrap();
+        std::fs::create_dir(&child).unwrap();
+        assert_eq!(scan_for_references(&root, &candidates).unwrap(), expected);
     }
 
     #[test]

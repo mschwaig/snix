@@ -40,7 +40,22 @@ pub mod fs;
 #[instrument(skip_all, ret(level = Level::TRACE), err)]
 pub async fn ingest_entries<DS, S, E>(
     directory_service: DS,
+    entries: S,
+) -> Result<Node, IngestionError<E>>
+where
+    DS: DirectoryService,
+    S: Stream<Item = Result<IngestionEntry, E>> + Send + std::marker::Unpin,
+    E: std::error::Error,
+{
+    ingest_entries_mapped(directory_service, entries, Ok).await
+}
+
+// Transform a completed directory before hashing it. Keep the original paths
+// as traversal keys so renaming a directory cannot detach its descendants.
+async fn ingest_entries_mapped<DS, S, E>(
+    directory_service: DS,
     mut entries: S,
+    map_directory: impl Fn(Directory) -> Result<Directory, crate::Error> + Send,
 ) -> Result<Node, IngestionError<E>>
 where
     DS: DirectoryService,
@@ -70,6 +85,8 @@ where
                     // In that case, it contained no children
                     .unwrap_or_default();
 
+                let directory = map_directory(directory)
+                    .map_err(|e| IngestionError::UploadDirectoryError(path.clone(), e))?;
                 let directory_size = directory.size();
                 let directory_digest = directory.digest();
 

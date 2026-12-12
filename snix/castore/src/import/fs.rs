@@ -3,7 +3,7 @@
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use std::fs::FileType;
-use std::os::unix::ffi::OsStringExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use tokio::io::BufReader;
@@ -138,6 +138,11 @@ where
 {
     let file_type = entry.file_type();
 
+    // NAR includes each child entry's raw basename, but not the root name.
+    if let Some(scanner) = reference_scanner.filter(|_| entry.depth() != 0) {
+        scanner.scan(entry.file_name().as_bytes());
+    }
+
     let fs_path = entry
         .path()
         .strip_prefix(prefix)
@@ -246,12 +251,13 @@ where
 /// rewritten content directly. Rewrites are length-preserving (see
 /// [`RewritePattern::new`]), so the [`IngestionEntry::Regular::size`] taken
 /// from the on-disk metadata stays correct.
-#[instrument(skip(blob_service, directory_service, rewrite_pattern), fields(path), err)]
+#[instrument(skip(blob_service, directory_service, rewrite_pattern, name_pattern), fields(path), err)]
 pub async fn ingest_path_with_rewrites<BS, DS, P, P2>(
     blob_service: BS,
     directory_service: DS,
     path: P,
     rewrite_pattern: &RewritePattern<P2>,
+    name_pattern: Option<&RewritePattern<P2>>,
 ) -> Result<Node, IngestionError<Error>>
 where
     P: AsRef<std::path::Path> + std::fmt::Debug,
@@ -273,7 +279,7 @@ where
         path.as_ref(),
         rewrite_pattern,
     );
-    ingest_entries(
+    super::ingest_entries_mapped(
         directory_service,
         entries.inspect({
             let span = span.clone();
@@ -283,8 +289,38 @@ where
                 }
             }
         }),
+        |directory| match name_pattern {
+            Some(pattern) => rewrite_names(directory, pattern),
+            None => Ok(directory),
+        },
     )
     .await
+}
+
+// Rewriting a NAR in place cannot change the order of its fields. Reject
+// collisions and order reversals instead of silently sorting a different NAR.
+fn rewrite_names<P: AsRef<[u8]>>(
+    directory: crate::Directory,
+    pattern: &RewritePattern<P>,
+) -> Result<crate::Directory, crate::Error> {
+    use crate::path::PathComponent;
+    if !directory.nodes().any(|(name, _)| pattern.is_match(name.as_ref())) {
+        return Ok(directory);
+    }
+    let mut nodes = Vec::new();
+    for (name, node) in directory.into_nodes() {
+        let mut raw = name.as_ref().to_vec();
+        rewrite_in_place(pattern, &mut raw, 0);
+        let new = PathComponent::try_from(bytes::Bytes::from(raw))
+            .map_err(|e| crate::Error::StorageError(e.to_string()))?;
+        if matches!(nodes.last(), Some((prev, _)) if prev >= &new) {
+            return Err(crate::Error::StorageError(
+                "name substitution changes NAR order or duplicates a child".into(),
+            ));
+        }
+        nodes.push((new, node));
+    }
+    crate::Directory::try_from_iter(nodes).map_err(|e| crate::Error::StorageError(e.to_string()))
 }
 
 /// Rewriting counterpart of [`dir_entries_to_ingestion_stream`].
@@ -514,6 +550,7 @@ mod tests {
             directory_service.clone(),
             &root,
             &pattern,
+            None,
         )
         .await
         .expect("ingest must succeed");
@@ -591,6 +628,7 @@ mod tests {
             directory_service_rw.clone(),
             &root,
             &pattern,
+            None,
         )
         .await
         .expect("rewriting ingest with empty pattern");
